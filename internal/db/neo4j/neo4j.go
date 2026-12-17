@@ -188,7 +188,7 @@ func (d *Driver) typeProperties(
 		required, _ := mandatory.(bool)
 		t.Columns = append(t.Columns, &model.Column{
 			Name:   key,
-			Type:   typ,
+			Type:   normalize(typ),
 			Native: typ,
 			// `mandatory` means every node with this label carries the property
 			// today — which the procedure computes from the data, not from a
@@ -206,6 +206,48 @@ func (d *Driver) typeProperties(
 		out = append(out, t)
 	}
 	return out, nil
+}
+
+// normalize maps a Cypher type name onto the conventional SQL name for the same
+// thing, the way every other driver here does.
+//
+// Inference classifies on the type name and knows the ANSI spellings. `String`
+// and `Long` are not among them, and the consequence here is worse than a
+// missing column: a property the procedures report as mandatory is unskipped by
+// inference and given a text generator, so a `Long` property was filled with
+// words. Neo4j is schemaless and accepts them, which means nothing fails — the
+// graph is simply wrong.
+//
+// A list type is deliberately left alone. There is no scalar generator that
+// produces a list, and a property absent from the created nodes is better than
+// one holding a single value where the graph holds a list.
+func normalize(typ string) string {
+	switch typ {
+	case "String":
+		return "text"
+	case "Long":
+		return "bigint"
+	case "Double", "Float":
+		return "double"
+	case "Boolean":
+		return "boolean"
+	case "Date":
+		return "date"
+	case "DateTime", "LocalDateTime":
+		return "timestamp"
+	case "Time", "LocalTime":
+		return "time"
+	case "Duration":
+		return "text"
+	case "Point":
+		return "text"
+	case "ByteArray":
+		return "binary"
+	default:
+		// Every list type (StringArray, LongArray, …) and anything a future
+		// version adds. Column.Native keeps the Cypher name either way.
+		return typ
+	}
 }
 
 // label pulls the label out of a procedure row, which spells it as a

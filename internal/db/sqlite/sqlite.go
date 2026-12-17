@@ -12,6 +12,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -251,8 +252,11 @@ func (d *Driver) loadIndexes(ctx context.Context, t *model.Table) error {
 	if err != nil {
 		return fmt.Errorf("indexes of %s: %w", t.Name, err)
 	}
-	type idx struct{ name string }
-	var uniques []idx
+	type idx struct {
+		name   string
+		unique bool
+	}
+	var uniques, all []idx
 	for rows.Next() {
 		var name string
 		var uniq int
@@ -260,8 +264,9 @@ func (d *Driver) loadIndexes(ctx context.Context, t *model.Table) error {
 			rows.Close()
 			return err
 		}
+		all = append(all, idx{name, uniq == 1})
 		if uniq == 1 {
-			uniques = append(uniques, idx{name})
+			uniques = append(uniques, idx{name, true})
 		}
 	}
 	err = rows.Err()
@@ -281,6 +286,29 @@ func (d *Driver) loadIndexes(ctx context.Context, t *model.Table) error {
 		if c := t.Column(cols[0]); c != nil {
 			c.Unique = true
 		}
+	}
+
+	// Every index is recorded as well, which is a different question: what a
+	// load has to maintain while it writes. The statement that recreates one
+	// comes from sqlite_master, so the advice quotes what the database was
+	// given rather than a reconstruction. An index SQLite created for a UNIQUE
+	// or PRIMARY KEY constraint has no SQL there — it is part of the table —
+	// and is left without a Def, which is also a fair warning that it cannot be
+	// dropped on its own.
+	for _, i := range all {
+		cols, err := d.indexColumns(ctx, i.name)
+		if err != nil {
+			return err
+		}
+		var def sql.NullString
+		if err := d.db.QueryRowContext(ctx,
+			"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", i.name,
+		).Scan(&def); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("definition of %s: %w", i.name, err)
+		}
+		t.Indexes = append(t.Indexes, &model.Index{
+			Name: i.name, Columns: cols, Unique: i.unique, Def: def.String,
+		})
 	}
 	return nil
 }

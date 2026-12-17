@@ -200,10 +200,54 @@ fail against the code as merged.
   headlessly and tests the router and the layout relaxation against boxes it
   supplies. `tests/browser/` drives a real Chromium: the layout as the browser
   computes it, edges checked against what was actually rendered, dragging,
-  folding, zoom, and a seeding run driven from the UI. Still uncovered: the
-  schema editor's dialogs and the context menus.
-- The index suggestion the README mentions does not exist, and the README says
-  so.
+  folding, zoom, a seeding run driven from the UI, and — since the last
+  session — the schema editor's dialogs (`schema_test.py`) and the context
+  menus (`menu_test.py`). The schema tests run against a second server with a
+  database of their own, because they apply DDL.
+- Distribution is built: `install.sh`, a Homebrew formula rendered at release
+  time, and a `Dockerfile` published to GHCR. Two things are not done and cannot
+  be from here: the tap repository has to exist and `HOMEBREW_TAP_REPO` /
+  `HOMEBREW_TAP_TOKEN` set on this repository, and neither the image job nor the
+  formula job has run yet — they fire on the next `v*` tag.
+- The index advice exists now: `plan.Advise` names the secondary indexes a run
+  of 100,000 rows or more will maintain, `seedora run` prints them with the
+  drop/rebuild pair, and the seed dialog shows the same list. It never drops
+  anything and there is no flag that does. Postgres, MySQL and SQLite read their
+  indexes; a driver that does not simply offers no advice. The rebuild statement
+  is only quoted where the engine can produce one (Postgres, SQLite) — MySQL has
+  no statement that renders a single index, so its entries carry the drop alone
+  and say so.
+- Ten drivers are still "written, not tested", and the whole non-relational
+  list is done. SQL Server, ClickHouse, Trino, MongoDB, Cassandra,
+  Elasticsearch, Neo4j, DynamoDB, Redis, Firebird and Oracle were the first eleven promoted — `make mssql-up`, `make clickhouse-up`, `make trino-up`,
+  `make mongo-up` / `make mongo-rs-up`, `make cassandra-up`, `make elastic-up`, `make neo4j-up`, `make dynamo-up`, `make redis-up`, `make firebird-up`, `make oracle-up`, their DSN variables, and the `engines` workflow — and the four that no container
+  can reach now have `docs/verifying-a-cloud-engine.md` instead. The rest are
+  unmoved. ClickHouse is tested by `internal/db/clickhouse/live_test.go` rather
+  than by the suite under `tests/`, which is written around foreign keys and a
+  transaction that unwinds; running it found the decimal bug below. Trino is tested
+  the same way and against a `memory` catalog, since the stock image ships no
+  connector that accepts a write. MongoDB is tested on both deployments it behaves
+  differently on, standalone and replica set, and running it found two bugs —
+  see the changelog. Cassandra is tested too, and ScyllaDB rides on
+  the same tests. Elasticsearch is tested too, and cost three
+  fixes. Neo4j, DynamoDB and Redis are tested too. Every
+  engine still marked "written" is one CI cannot reach, and that was checked
+  rather than assumed: Vertica's community image no longer resolves and the
+  `opentext/vertica-k8s` one that does pull has no entrypoint and no
+  `admintools`, since the Kubernetes operator is meant to supply both; SAP HANA
+  Express is a 13 GB amd64 image wanting 8 GB of RAM; Redshift and Aurora are
+  managed services; Snowflake, BigQuery and Databricks bill per run. The next
+  move on any of them is `docs/verifying-a-cloud-engine.md`, by hand, with an
+  account. Note the pattern in the fixes so far:
+  the driver interface has never needed a change, and every bug has been either
+  a value the client library would not marshal (decimal, UUID) or a type name
+  inference does not recognise — and an unrecognised type is *skipped*, so the
+  column silently vanishes from every row. Check the decimal, UUID, date and
+  address paths of the next driver first, and check that every column in its
+  catalog produces a plan entry with Skip false *and a generator that suits the
+  type* — Neo4j showed that Skip alone is not enough, since a mandatory column
+  is unskipped and filled with whatever the unclassified fallback produces. On a
+  schemaless engine that lands silently.
 - The integration tests in `tests/` cover whichever engines the environment
   names. `make pg-up` and `make mysql-up` start both, `make test-all` runs
   everything against them. A DSN that is set but does not work is now a failure

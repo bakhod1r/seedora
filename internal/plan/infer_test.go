@@ -55,3 +55,60 @@ func TestQualifiedNamesAreLeftAlone(t *testing.T) {
 		}
 	}
 }
+
+// An address column is a string to every classifier and a strict format to the
+// engine: Postgres refuses a sentence in an `inet`, and Elasticsearch refuses
+// one in an `ip` — per document, mid-run. Before this rule both were
+// unrecognised types, which meant the column was skipped on Postgres and every
+// document came out without the field on Elasticsearch.
+func TestAnAddressColumnGetsAnAddress(t *testing.T) {
+	for _, typ := range []string{"inet", "ip", "cidr", "IP"} {
+		tbl := &model.Table{Name: "sessions", Columns: []*model.Column{col("source", typ, 0)}}
+		cp := InferColumn(&model.Schema{Tables: []*model.Table{tbl}}, tbl, tbl.Columns[0])
+		if cp.Generator != "ipv4" {
+			t.Errorf("%s: got %q, want ipv4 (%s)", typ, cp.Generator, cp.Why)
+		}
+		if cp.Skip {
+			t.Errorf("%s: the column would be left out of every row", typ)
+		}
+	}
+}
+
+// The sole primary key column is unique whether or not a unique index says so.
+// A relational catalog usually carries the index and this changes nothing;
+// where there is none — DynamoDB's key schema, a Redis key template, a document
+// store — it is the only statement of uniqueness there is, and without it the
+// generator repeats the key. A duplicate insert fails loudly on one engine and
+// silently overwrites on a key-value store, which is how a run reports 500 rows
+// and leaves 388 behind.
+func TestASolePrimaryKeyIsUnique(t *testing.T) {
+	tbl := &model.Table{
+		Name:       "users",
+		PrimaryKey: []string{"id"},
+		Columns:    []*model.Column{col("id", "bigint", 0), col("email", "varchar", 120)},
+	}
+	s := &model.Schema{Tables: []*model.Table{tbl}}
+
+	if cp := InferColumn(s, tbl, tbl.Columns[0]); !cp.Unique {
+		t.Error("the primary key column was not made unique")
+	}
+	// And nothing else is: a column that merely sits next to a key has no
+	// uniqueness to claim.
+	if cp := InferColumn(s, tbl, tbl.Columns[1]); cp.Unique {
+		t.Error("a non-key column was made unique")
+	}
+
+	// A compound key says nothing about either half on its own — the pair is
+	// what is unique, and the seeder assigns those as pairs.
+	pair := &model.Table{
+		Name:       "memberships",
+		PrimaryKey: []string{"tenant", "user_id"},
+		Columns:    []*model.Column{col("tenant", "varchar", 40), col("user_id", "bigint", 0)},
+	}
+	ps := &model.Schema{Tables: []*model.Table{pair}}
+	for _, c := range pair.Columns {
+		if cp := InferColumn(ps, pair, c); cp.Unique {
+			t.Errorf("%s: half of a compound key was made unique on its own", c.Name)
+		}
+	}
+}

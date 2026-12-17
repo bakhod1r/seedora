@@ -208,6 +208,13 @@ func seedFromConfig(
 		fmt.Printf("Seeding %s · %s\n", d.Name(), config.Redacted(dsn))
 	}
 
+	// Said before the run rather than after it: the point of the advice is that
+	// somebody may want to act on it, and after the load there is nothing left
+	// to decide. It is a note, not a prompt — the run goes ahead either way.
+	if !f.quiet && destination == nil && !cfg.DryRun {
+		reportIndexAdvice(plan.Advise(s, p, cfg.Rows))
+	}
+
 	res, err := seed.Run(ctx, d, s, p, seed.Options{
 		Seed:     cfg.Seed,
 		Locale:   cfg.Locale,
@@ -228,6 +235,35 @@ func seedFromConfig(
 	report(res)
 	listFiles()
 	return nil
+}
+
+// reportIndexAdvice names the indexes a large run maintains on every row, and
+// prints the pair of statements that would drop and rebuild one.
+//
+// It never runs either, and there is no flag that would. An index Seedora did
+// not create is not Seedora's to drop: the rebuild can cost more than the load
+// it saved, a concurrent reader may be relying on it, and on several engines a
+// dropped index cannot be recovered from anything this tool holds. What it can
+// do honestly is point.
+func reportIndexAdvice(advice []plan.IndexAdvice) {
+	if len(advice) == 0 {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "\n%d secondary index(es) will be maintained during this run:\n", len(advice))
+	for _, a := range advice {
+		fmt.Fprintf(os.Stderr, "  %s\n", a.Describe())
+		drop, create := a.Statements()
+		if create == "" {
+			// Without a rebuild statement the advice is half a suggestion, and
+			// the missing half is the one that matters.
+			fmt.Fprintf(os.Stderr, "      %s   (no rebuild statement available from this engine — "+
+				"copy the index definition before dropping it)\n", drop)
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "      %s\n      …run, then: %s\n", drop, create)
+	}
+	fmt.Fprintf(os.Stderr, "Seedora does not drop them: that is a decision about your database, "+
+		"not about this load.\n\n")
 }
 
 // applyMigrations reads a project's migration files and creates the tables the

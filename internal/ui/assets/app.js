@@ -3027,14 +3027,43 @@ function decorate(path, d, opts) {
   return nodes;
 }
 
+// selfLoopOut is how far a self join may stand off the right of its card.
+//
+// The room is measured against the cards level with the loop, because those are
+// the only ones it can reach: a card two rows down shares no height with it and
+// is not in the way however close its column sits. What is left after a margin
+// is the ceiling, and the loop takes the lesser of that and what it wanted.
+//
+// The floor is there for cards sitting side by side with nothing between them,
+// which a drag can always produce. A loop that narrow reads as a bracket on the
+// card's edge rather than a shape, but it is the card's own edge it is drawn
+// against, and a flattened loop is easier to follow than one drawn over the
+// neighbour.
+function selfLoopOut(right, y1, y2, want, boxes, self) {
+  const top = Math.min(y1, y2);
+  const bottom = Math.max(y1, y2);
+
+  let room = Infinity;
+  for (const b of (boxes || [])) {
+    if (b.table === self) continue;
+    if (b.bottom <= top || b.top >= bottom) continue;
+    if (b.left >= right) room = Math.min(room, b.left - right);
+  }
+  if (room === Infinity) return want;
+  return Math.max(10, Math.min(want, room - 6));
+}
+
 function selfEdge(a, b, base, lit, hue, opts) {
   const x = fromScreen(Math.max(a.right, b.right) - base.left);
   const y1 = fromScreen(a.top + a.height / 2 - base.top);
   const y2 = fromScreen(b.top + b.height / 2 - base.top);
 
   // The loop widens with the gap between the two rows, so a reference across a
-  // tall card does not collapse into a flat line against its edge.
-  const out = 22 + Math.min(26, Math.abs(y2 - y1) * 0.4);
+  // tall card does not collapse into a flat line against its edge — but only as
+  // far as the room beside the card allows. Every other line on the diagram is
+  // routed around the cards; this one is drawn, so it has to measure for itself.
+  const want = 22 + Math.min(26, Math.abs(y2 - y1) * 0.4);
+  const out = selfLoopOut(x, y1, y2, want, opts.boxes, opts.from);
 
   const d = roundedPath([
     { x, y: y1 },
@@ -4417,6 +4446,56 @@ function updateSeedTotal() {
   go.textContent = total === 0 ? "Nothing to seed" : `Seed ${fmt(total)} rows`;
 
   showOrphanWarning();
+  showIndexNote();
+}
+
+// adviseAbove matches internal/plan: below this the rebuild costs more than the
+// load it would have saved, and a note on every small run is one people stop
+// reading.
+const adviseAbove = 100000;
+
+// showIndexNote names the secondary indexes a large run maintains on every row.
+//
+// It suggests and never acts. There is no button here that drops an index: an
+// index this tool did not create is not its to remove — the rebuild can cost
+// more than the load it saved, a reader may be depending on it, and on several
+// engines the statement that recreates it cannot be recovered afterwards.
+function showIndexNote() {
+  const box = $("seed-indexes");
+  if (!box) return;
+  const heavy = [];
+
+  for (const t of app.schema.tables) {
+    const tp = app.plan.tables[t.name];
+    if (!tp || tp.skip || tp.rows < adviseAbove) continue;
+    for (const idx of t.indexes || []) {
+      // A unique index is what the run relies on to catch a collision and a
+      // primary key is not a performance decision. Neither is ever offered.
+      if (idx.unique || idx.primary) continue;
+      heavy.push({ table: t.name, index: idx, rows: tp.rows });
+    }
+  }
+
+  box.innerHTML = "";
+  if (!heavy.length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  box.appendChild(el("strong", null,
+    heavy.length === 1
+      ? "1 secondary index will be maintained during this run"
+      : `${heavy.length} secondary indexes will be maintained during this run`));
+  const ul = el("ul");
+  for (const h of heavy) {
+    const cols = (h.index.columns || []).join(", ");
+    ul.appendChild(el("li", null,
+      `${h.index.name} on ${h.table}${cols ? ` (${cols})` : ""} — every one of ${fmt(h.rows)} rows`));
+  }
+  box.appendChild(ul);
+  box.appendChild(el("div", "field-hint",
+    "Dropping them before a load and rebuilding after can be faster. Seedora does not: " +
+    "that is a decision about your database, not about this run."));
 }
 
 // showOrphanWarning catches the mistake the table list makes easy: leaving a

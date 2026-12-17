@@ -26,10 +26,22 @@ list rather than deferred.
   CI. No new driver code, but two real fixes to the Postgres driver: a catalog
   filter that returned zero tables on CockroachDB, and a double truncate inside
   one transaction that YugabyteDB rejects outright.
-- **Written.** All seventeen remaining drivers exist and compile — the five
-  relational, ClickHouse, Trino, Redshift, Databricks, Snowflake, BigQuery, and
-  the six non-relational. None has been run against a live server, and the
-  README says so in those words.
+- **Verified since.** SQL Server, in a workflow of its own — the first engine
+  whose driver is its own code rather than a wire-compatible reuse of another's.
+  It needed no change to `db.Driver` and no fix to the driver, which is the
+  first evidence that the interface was drawn rather than fitted. ClickHouse
+  followed and cost one real fix: a generated float into a `Decimal` column
+  failed the whole batch, because the native protocol converts nothing. Neither
+  engine needed a change to the interface. Trino followed and cost nothing at
+  all — the first driver here to be right the first time it met a live server.
+  MongoDB cost two: a standalone deployment could not be seeded at all, and
+  every string field came back unclassified. Both were invisible without a
+  server to run against, which is the argument this document has been making.
+- **Written.** Seven drivers are still in this state: SAP HANA, Vertica,
+  Redshift, Databricks, Snowflake, BigQuery, and Aurora, which has no driver of
+  its own. None has been run against a live server, and none can be — each is
+  blocked by an account, a licence, or an image that no longer exists publicly.
+  `docs/verifying-a-cloud-engine.md` is the only route left for them.
 - **Build tags.** Four sets, in `cmd/seedora/drivers_*.go`, with the release
   matrix behind them. Measured: default 21.0 MB, `enterprise` 37.7 MB, `nosql`
   33.7 MB, `warehouse` 66.8 MB, `all` 109.4 MB — which is the 109 MB this

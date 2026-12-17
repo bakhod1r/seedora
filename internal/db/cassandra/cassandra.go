@@ -25,6 +25,9 @@ import (
 	"time"
 
 	"github.com/gocql/gocql"
+	// The decimal type gocql marshals a CQL decimal from; it arrives with gocql
+	// rather than as a dependency of Seedora's own.
+	"gopkg.in/inf.v0"
 
 	"github.com/bakhod1r/seedora/internal/db"
 	"github.com/bakhod1r/seedora/internal/ddl"
@@ -326,10 +329,18 @@ func (t *Tx) Insert(ctx context.Context, tb *model.Table, cols []string, rows db
 		}()
 	}
 
+	// The protocol type-checks every argument against the column it is bound
+	// to, so the columns needing a different Go type than the generator
+	// produces are worked out once rather than per row.
+	convert := converters(tb, cols)
+
 	for row := range rows.Rows() {
 		args := make([]any, len(cols))
 		for i, c := range cols {
 			args[i] = value(row[c])
+			if convert[i] != nil {
+				args[i] = convert[i](args[i])
+			}
 		}
 		select {
 		case work <- args:
@@ -355,6 +366,94 @@ func (t *Tx) Insert(ctx context.Context, tb *model.Table, cols []string, rows db
 		return written, fmt.Errorf("generate rows for %s: %w", tb.Name, err)
 	}
 	return written, nil
+}
+
+// converters returns the per-column conversion each position needs, or nil
+// where the generated value already has a type gocql can marshal.
+//
+// Two CQL types accept nothing a generator produces. `decimal` is marshalled
+// from inf.Dec and from nothing else, so a float64 fails with "can not marshal
+// float64 into decimal" — every money column in every schema that has one. And
+// `uuid` is marshalled from gocql.UUID, a string, or 16 raw bytes, while the
+// generator produces a google/uuid value, which is a distinct type however
+// alike it looks. Both failed the whole write.
+func converters(tb *model.Table, cols []string) []func(any) any {
+	out := make([]func(any) any, len(cols))
+	for i, name := range cols {
+		c := tb.Column(name)
+		if c == nil {
+			continue
+		}
+		switch baseType(c.Native) {
+		case "decimal":
+			out[i] = asDecimal
+		case "uuid", "timeuuid":
+			out[i] = asUUID
+		}
+	}
+	return out
+}
+
+// asUUID converts what a generator produces into what the column takes. Every
+// UUID type in Go prints the same canonical form, so the text is the one
+// representation they all agree on.
+func asUUID(v any) any {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case gocql.UUID:
+		return x
+	case string:
+		if u, err := gocql.ParseUUID(x); err == nil {
+			return u
+		}
+		return x
+	case [16]byte:
+		return gocql.UUID(x)
+	case fmt.Stringer:
+		if u, err := gocql.ParseUUID(x.String()); err == nil {
+			return u
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+// asDecimal converts what a generator produces into what the column takes. A
+// value it cannot convert is passed through rather than replaced: the driver's
+// own error names the column and the type, which is more use than a null.
+func asDecimal(v any) any {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case *inf.Dec:
+		return x
+	case float64:
+		d := new(inf.Dec)
+		// The rendered decimal is the value as it reads, so a generated 12.34
+		// is stored as 12.34 rather than as the binary float nearest to it.
+		if _, ok := d.SetString(strconv.FormatFloat(x, 'f', -1, 64)); ok {
+			return d
+		}
+		return x
+	case float32:
+		return asDecimal(float64(x))
+	case int64:
+		return inf.NewDec(x, 0)
+	case int:
+		return inf.NewDec(int64(x), 0)
+	case int32:
+		return inf.NewDec(int64(x), 0)
+	case string:
+		d := new(inf.Dec)
+		if _, ok := d.SetString(x); ok {
+			return d
+		}
+		return x
+	default:
+		return v
+	}
 }
 
 // value adapts the few generated types the protocol will not take as they are.

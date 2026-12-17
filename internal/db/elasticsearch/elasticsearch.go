@@ -183,7 +183,7 @@ func fields(prefix string, props map[string]json.RawMessage) []*model.Column {
 		}
 		out = append(out, &model.Column{
 			Name:   path,
-			Type:   f.Type,
+			Type:   normalize(f.Type),
 			Native: f.Type,
 			// Every field in Elasticsearch is optional: a document missing one
 			// is indexed happily, and the field simply has no value. There is
@@ -192,6 +192,50 @@ func fields(prefix string, props map[string]json.RawMessage) []*model.Column {
 		})
 	}
 	return out
+}
+
+// normalize maps an Elasticsearch field type onto the conventional SQL name for
+// the same thing, the way every other driver here does.
+//
+// Inference classifies on the type name and knows the ANSI spellings. Almost
+// none of the names below is one: `keyword` — the type of every identifier,
+// email and code in a mapping — and `long`, the type of every counter, are the
+// two that matter most, and an unrecognised type is not merely unclassified but
+// skipped, so those fields were left out of every document the seeder wrote.
+// Column.Native keeps the mapping's own name.
+func normalize(typ string) string {
+	switch typ {
+	case "keyword", "constant_keyword", "wildcard", "text", "match_only_text",
+		"search_as_you_type", "version", "geo_point", "geo_shape":
+		return "text"
+	case "ip":
+		// Not text: the mapping rejects anything that is not an address, so
+		// this has to reach the generator that produces one.
+		return "ip"
+	case "long", "unsigned_long":
+		return "bigint"
+	case "integer":
+		return "integer"
+	case "short":
+		return "smallint"
+	case "byte":
+		return "tinyint"
+	case "double", "float", "half_float", "scaled_float":
+		return "double"
+	case "boolean":
+		return "boolean"
+	case "date", "date_nanos":
+		return "timestamp"
+	case "binary":
+		return "binary"
+	case "object", "nested", "flattened":
+		return "json"
+	default:
+		// A type with no conventional name is reported as it is, and inference
+		// skipping it is the honest outcome — better an absent field than a
+		// value the mapping rejects.
+		return typ
+	}
 }
 
 // count fills in the row count, which the _count endpoint answers exactly and
@@ -349,6 +393,20 @@ func (t *Tx) Insert(ctx context.Context, tb *model.Table, cols []string, rows db
 // search a subsequent read would run, and the seeder would see rows it had just
 // removed.
 func (t *Tx) Truncate(ctx context.Context, tb *model.Table) error {
+	// Refresh first. delete_by_query only sees what is searchable, and a
+	// document written by _bulk is not searchable until a refresh — up to a
+	// second later by default. Without this, emptying an index that was
+	// written to moments ago deletes nothing and reports success, and the run
+	// that asked for a clean table gets the old documents plus the new ones.
+	if res, err := t.es.Indices.Refresh(
+		t.es.Indices.Refresh.WithContext(ctx),
+		t.es.Indices.Refresh.WithIndex(tb.Name),
+	); err != nil {
+		return fmt.Errorf("truncate %s: %w", tb.Name, err)
+	} else if err := closeResponse(res); err != nil {
+		return fmt.Errorf("truncate %s: %w", tb.Name, err)
+	}
+
 	res, err := t.es.DeleteByQuery([]string{tb.Name},
 		strings.NewReader(`{"query":{"match_all":{}}}`),
 		t.es.DeleteByQuery.WithContext(ctx),

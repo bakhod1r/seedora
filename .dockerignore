@@ -1,0 +1,14 @@
+# The build needs the source and nothing else. Everything below is either large,
+# machine-specific, or would invalidate the layer cache on every run.
+.git
+.github
+.venv
+tmp
+dist
+docs/demo
+benchmarks
+tests/browser/__pycache__
+*.db
+*.fdb
+coverage.out
+seedora

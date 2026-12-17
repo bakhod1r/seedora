@@ -142,7 +142,7 @@ ORDER BY c.TABLE_NAME, c.COLUMN_ID`
 		typ := strings.ToLower(dataType)
 		c := &model.Column{
 			Name:       name,
-			Type:       typ,
+			Type:       normalize(typ, scale),
 			Native:     native(dataType, charLen, precision, scale),
 			Nullable:   nullable == "Y",
 			HasDefault: hasDefault == 1,
@@ -163,6 +163,50 @@ ORDER BY c.TABLE_NAME, c.COLUMN_ID`
 		return nil, err
 	}
 	return byName, nil
+}
+
+// normalize maps an Oracle type name onto the conventional SQL name for the
+// same thing, the way every other driver here does. Column.Native keeps the
+// Oracle spelling, with its precision and length.
+//
+// `number` is the one that matters. Inference classifies on the type name and
+// does not know that spelling, and an unclassified column is matched on its
+// name alone — so `id NUMBER` matched the name "id", which means a UUID nearly
+// everywhere else, and the run died on `ORA-01722: unable to convert string
+// value containing 'e' to a number`. The scale decides which kind of number it
+// is: a scale of zero is a whole number, and anything else has a fractional
+// part.
+func normalize(typ string, scale int) string {
+	switch {
+	case typ == "number":
+		if scale > 0 {
+			return "numeric"
+		}
+		return "integer"
+	case typ == "float", typ == "binary_float", typ == "binary_double":
+		return "double"
+	case typ == "varchar2", typ == "nvarchar2":
+		return "varchar"
+	case typ == "nchar":
+		return "char"
+	case typ == "clob", typ == "nclob", typ == "long":
+		return "text"
+	case typ == "blob", typ == "raw", typ == "long raw", typ == "bfile":
+		return "binary"
+	case typ == "date":
+		// A DATE carries a time of day here, unlike everywhere else.
+		return "timestamp"
+	case strings.HasPrefix(typ, "timestamp"):
+		return "timestamp"
+	case strings.HasPrefix(typ, "interval"):
+		return "interval"
+	case typ == "xmltype":
+		return "xml"
+	default:
+		// json, boolean, rowid, and anything a future release adds: already
+		// conventional, or with no conventional name to map onto.
+		return typ
+	}
 }
 
 // loadIdentity marks the columns that fill themselves. An identity column has
