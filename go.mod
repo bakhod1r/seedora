@@ -15,19 +15,17 @@ require (
 	github.com/elastic/go-elasticsearch/v8 v8.19.7
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/gocql/gocql v1.7.0
-	github.com/jackc/pgx/v5 v5.10.0
-	github.com/microsoft/go-mssqldb v1.10.0
-	github.com/nakagami/firebirdsql v0.9.19
-	github.com/neo4j/neo4j-go-driver/v5 v5.28.4
-	github.com/redis/go-redis/v9 v9.22.0
-	github.com/shopspring/decimal v1.4.0
+	github.com/jackc/pgx/v5 v5.13.0
+	github.com/microsoft/go-mssqldb v1.12.0
+	github.com/nakagami/firebirdsql v0.9.25
+	github.com/neo4j/neo4j-go-driver/v5 v5.28.7
+	github.com/redis/go-redis/v9 v9.24.1
 	github.com/sijms/go-ora/v2 v2.9.0
 	github.com/snowflakedb/gosnowflake v1.19.1
-	github.com/trinodb/trino-go-client v0.333.0
-	github.com/vertica/vertica-sql-go v1.3.8
-	go.mongodb.org/mongo-driver/v2 v2.8.0
-	google.golang.org/api v0.287.1
-	gopkg.in/inf.v0 v0.9.1
+	github.com/trinodb/trino-go-client v1.6.0
+	github.com/vertica/vertica-sql-go v1.4.0
+	go.mongodb.org/mongo-driver/v2 v2.11.0
+	google.golang.org/api v0.317.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.61.1
 )
@@ -143,6 +141,7 @@ require (
 	github.com/rogpeppe/go-internal v1.16.0 // indirect
 	github.com/rs/zerolog v1.28.0 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
+	github.com/shopspring/decimal v1.6.0 // indirect
 	github.com/sirupsen/logrus v1.9.4 // indirect
 	github.com/xdg-go/scram v1.4.0 // indirect
 	github.com/xdg-go/stringprep v1.0.4 // indirect
@@ -170,11 +169,12 @@ require (
 	golang.org/x/time v0.16.0 // indirect
 	golang.org/x/tools v0.52.0 // indirect
 	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da // indirect
-	google.golang.org/genproto v0.0.0-20260319201613-d00831a3d3e7 // indirect
-	google.golang.org/genproto/googleapis/api v0.0.0-20260630182238-925bb5da69e7 // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20260630182238-925bb5da69e7 // indirect
-	google.golang.org/grpc v1.82.1 // indirect
-	google.golang.org/protobuf v1.36.11 // indirect
+	google.golang.org/genproto v0.0.0-20261123191846-1e707ab9fbc2 // indirect
+	google.golang.org/genproto/googleapis/api v0.0.0-20261208174415-ec42e8b014cb // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb // indirect
+	google.golang.org/grpc v1.85.0 // indirect
+	google.golang.org/protobuf v1.36.12 // indirect
+	gopkg.in/inf.v0 v0.9.1 // indirect
 	gotest.tools/gotestsum v1.8.2 // indirect
 	howett.net/plist v0.0.0-20181124034731-591f970eefbb // indirect
 	modernc.org/libc v1.79.0 // indirect
