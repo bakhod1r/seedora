@@ -9,7 +9,7 @@ LDFLAGS := -s -w \
 	-X main.commit=$(COMMIT) \
 	-X main.date=$(DATE)
 
-.PHONY: help build dev dev-big dev-mysql test test-js test-browser test-all race cover vet fmt lint bench pages clean demo demo-big mysql-up mysql-down pg-up pg-down
+.PHONY: help build dev dev-big dev-mysql test test-js test-browser test-all race cover vet fmt lint bench pages clean demo demo-big mysql-up mysql-down pg-up pg-down mssql-up mssql-down clickhouse-up clickhouse-down trino-up trino-down mongo-up mongo-down mongo-rs-up mongo-rs-down cassandra-up cassandra-down elastic-up elastic-down neo4j-up neo4j-down dynamo-up dynamo-down redis-up redis-down firebird-up firebird-down oracle-up oracle-down
 
 help:
 	@echo "build   single binary with the UI embedded"
@@ -24,6 +24,28 @@ help:
 	@echo "test-all everything above, plus the integration tests against the throwaway servers"
 	@echo "pg-up   start a throwaway PostgreSQL in Docker, on :15432"
 	@echo "pg-down remove it"
+	@echo "mssql-up start a throwaway SQL Server in Docker, on :11433"
+	@echo "mssql-down remove it"
+	@echo "clickhouse-up start a throwaway ClickHouse in Docker, on :19000"
+	@echo "clickhouse-down remove it"
+	@echo "trino-up start a throwaway Trino in Docker, on :18080"
+	@echo "trino-down remove it"
+	@echo "mongo-up start a standalone MongoDB in Docker, on :27018 (no transactions)"
+	@echo "mongo-rs-up start a single-node replica set, on :27019 (transactions)"
+	@echo "mongo-down / mongo-rs-down remove them"
+	@echo "cassandra-up start a throwaway Cassandra in Docker, on :19042"
+	@echo "cassandra-down remove it"
+	@echo "elastic-up start a throwaway Elasticsearch in Docker, on :19200"
+	@echo "elastic-down remove it"
+	@echo "neo4j-up start a throwaway Neo4j in Docker, on :17687"
+	@echo "neo4j-down remove it"
+	@echo "dynamo-up start the DynamoDB emulator in Docker, on :18000"
+	@echo "redis-up start a throwaway Redis in Docker, on :16379"
+	@echo "dynamo-down / redis-down remove them"
+	@echo "firebird-up start a throwaway Firebird in Docker, on :13050"
+	@echo "firebird-down remove it"
+	@echo "oracle-up start a throwaway Oracle Free in Docker, on :11521"
+	@echo "oracle-down remove it"
 	@echo "race    unit tests under the race detector"
 	@echo "cover   tests with a coverage report"
 	@echo "bench   generation and insert throughput"
@@ -67,11 +89,25 @@ test-browser:
 		echo "or pass one: make test-browser PYTHON=/path/to/python"; exit 1; }
 	$(PYTHON) -m pytest tests/browser/ -q
 
-# Everything, including the integration tests that skip without a server. Both
-# containers have to be up; `make pg-up mysql-up` first.
+# Everything, including the integration tests that skip without a server. Every
+# container has to be up; `make pg-up mysql-up mssql-up` first.
+#
+# A DSN that is set but cannot be reached is a failure, not a skip, so this
+# target is all or nothing on purpose.
 test-all: test-js
 	SEEDORA_TEST_POSTGRES=postgres://seedora:seedora@127.0.0.1:15432/seedora_test?sslmode=disable \
 	SEEDORA_TEST_MYSQL=mysql://root:seedora@127.0.0.1:13306/seedora_dev \
+	SEEDORA_TEST_SQLSERVER='sqlserver://sa:Seedora!Passw0rd@127.0.0.1:11433?database=master' \
+	SEEDORA_TEST_CLICKHOUSE='clickhouse://default:seedora@127.0.0.1:19000/seedora_test' \
+	SEEDORA_TEST_TRINO='trino://test@127.0.0.1:18080?catalog=memory&schema=seedora_test' \
+	SEEDORA_TEST_MONGODB='mongodb://127.0.0.1:27018/seedora_test' \
+	SEEDORA_TEST_CASSANDRA='cassandra://127.0.0.1:19042/seedora_test' \
+	SEEDORA_TEST_ELASTICSEARCH='elasticsearch://127.0.0.1:19200' \
+	SEEDORA_TEST_NEO4J='neo4j://neo4j:seedora-test@127.0.0.1:17687' \
+	SEEDORA_TEST_DYNAMODB='dynamodb://local:local@127.0.0.1:18000/?region=us-east-1' \
+	SEEDORA_TEST_REDIS='redis://127.0.0.1:16379/0' \
+	SEEDORA_TEST_FIREBIRD='firebird://SYSDBA:seedora@127.0.0.1:13050//var/lib/firebird/data/seedora_test.fdb' \
+	SEEDORA_TEST_ORACLE='oracle://seedora:seedora@127.0.0.1:11521/FREEPDB1' \
 	go test ./...
 
 # The Postgres counterpart to mysql-up. The integration tests in tests/ skip
@@ -87,6 +123,181 @@ pg-up:
 
 pg-down:
 	docker rm -f seedora-postgres
+
+# A throwaway SQL Server. The image is amd64 only, so on an Apple Silicon
+# machine this runs under emulation — slower to start, which is what the long
+# wait below is for. The password has to satisfy the server's own policy or the
+# container exits on boot without saying why.
+mssql-up:
+	docker run -d --name seedora-mssql --platform linux/amd64 \
+		-e ACCEPT_EULA=Y -e 'MSSQL_SA_PASSWORD=Seedora!Passw0rd' -e MSSQL_PID=Developer \
+		-p 11433:1433 mcr.microsoft.com/mssql/server:2022-latest
+	@echo "waiting for SQL Server…"
+	@until docker exec seedora-mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost \
+		-U sa -P 'Seedora!Passw0rd' -Q "SELECT 1" >/dev/null 2>&1; do sleep 2; done
+	@echo "sqlserver://sa:Seedora!Passw0rd@127.0.0.1:11433?database=master"
+
+mssql-down:
+	docker rm -f seedora-mssql
+
+# A throwaway ClickHouse. The native protocol is on 9000; 8123 is the HTTP
+# interface, which Seedora does not speak but which is what a browser or curl
+# can reach the server on while debugging.
+clickhouse-up:
+	docker run -d --name seedora-clickhouse \
+		-e CLICKHOUSE_PASSWORD=seedora -e CLICKHOUSE_DB=seedora_test \
+		-p 18123:8123 -p 19000:9000 clickhouse/clickhouse-server:24.8-alpine
+	@echo "waiting for ClickHouse…"
+	@until docker exec seedora-clickhouse clickhouse-client --password seedora -q "SELECT 1" >/dev/null 2>&1; do sleep 1; done
+	@echo "clickhouse://default:seedora@127.0.0.1:19000/seedora_test"
+
+clickhouse-down:
+	docker rm -f seedora-clickhouse
+
+# A throwaway Trino. The stock image carries no connector that accepts a write,
+# so a memory catalog is written into it: what a Trino statement may do is the
+# connector's answer, not Trino's, and a coordinator with nothing writable
+# behind it cannot test a seeding tool at all.
+trino-up:
+	@mkdir -p tmp/trino
+	@printf 'connector.name=memory\n' > tmp/trino/memory.properties
+	docker run -d --name seedora-trino -p 18080:8080 trinodb/trino:483
+	@echo "waiting for Trino…"
+	@until docker exec seedora-trino trino --execute "SELECT 1" >/dev/null 2>&1; do sleep 2; done
+	# The catalog is copied in and the server restarted, rather than bind
+	# mounted: a mount needs the directory to be shared with the Docker VM,
+	# which is a per-machine setting this cannot assume.
+	docker cp tmp/trino/memory.properties seedora-trino:/etc/trino/catalog/memory.properties
+	docker restart seedora-trino
+	@until docker exec seedora-trino trino --execute "SELECT 1" >/dev/null 2>&1; do sleep 2; done
+	@docker exec seedora-trino trino --execute "CREATE SCHEMA IF NOT EXISTS memory.seedora_test" >/dev/null
+	@echo "trino://test@127.0.0.1:18080?catalog=memory&schema=seedora_test"
+
+trino-down:
+	docker rm -f seedora-trino
+
+# Two MongoDBs, because the driver behaves differently on each and both are
+# real deployments. A standalone has no oplog and so no transactions, which is
+# what most local development runs; a replica set has them, and there a
+# rollback really unwinds. The tests read which one they are talking to and
+# assert the behaviour that is correct for it.
+mongo-up:
+	docker run -d --name seedora-mongo -p 27018:27017 mongo:7
+	@echo "waiting for MongoDB…"
+	@until docker exec seedora-mongo mongosh --quiet --eval "db.adminCommand({ping:1}).ok" >/dev/null 2>&1; do sleep 1; done
+	@echo "mongodb://127.0.0.1:27018/seedora_test"
+
+mongo-down:
+	docker rm -f seedora-mongo
+
+mongo-rs-up:
+	docker run -d --name seedora-mongo-rs -p 27019:27017 mongo:7 --replSet rs0 --bind_ip_all
+	@echo "waiting for MongoDB…"
+	@until docker exec seedora-mongo-rs mongosh --quiet --eval "db.adminCommand({ping:1}).ok" >/dev/null 2>&1; do sleep 1; done
+	@docker exec seedora-mongo-rs mongosh --quiet --eval \
+		"rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27017'}]})" >/dev/null 2>&1 || true
+	@echo "waiting for the set to elect itself…"
+	@until docker exec seedora-mongo-rs mongosh --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true; do sleep 1; done
+	@echo "mongodb://127.0.0.1:27019/seedora_test?directConnection=true"
+
+mongo-rs-down:
+	docker rm -f seedora-mongo-rs
+
+# A throwaway Cassandra. It is the slowest of these to start — a minute is
+# normal — and the keyspace has to exist before a DSN can name one, since a
+# keyspace is what a schema means here.
+cassandra-up:
+	docker run -d --name seedora-cassandra -p 19042:9042 \
+		-e CASSANDRA_CLUSTER_NAME=seedora -e HEAP_NEWSIZE=128M -e MAX_HEAP_SIZE=1G \
+		cassandra:5
+	@echo "waiting for Cassandra…"
+	@until docker exec seedora-cassandra cqlsh -e "SELECT release_version FROM system.local" >/dev/null 2>&1; do sleep 5; done
+	@docker exec seedora-cassandra cqlsh -e \
+		"CREATE KEYSPACE IF NOT EXISTS seedora_test WITH replication = {'class':'SimpleStrategy','replication_factor':1}" >/dev/null
+	@echo "cassandra://127.0.0.1:19042/seedora_test"
+
+cassandra-down:
+	docker rm -f seedora-cassandra
+
+# A throwaway Elasticsearch. Security is off because a token exchange has
+# nothing to do with what these tests exercise, and the heap is capped so the
+# container does not take a third of the machine.
+elastic-up:
+	docker run -d --name seedora-es -p 19200:9200 \
+		-e discovery.type=single-node -e xpack.security.enabled=false \
+		-e ES_JAVA_OPTS="-Xms512m -Xmx1g" \
+		docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+	@echo "waiting for Elasticsearch…"
+	@until curl -sf http://127.0.0.1:19200/_cluster/health >/dev/null 2>&1; do sleep 2; done
+	@echo "elasticsearch://127.0.0.1:19200"
+
+elastic-down:
+	docker rm -f seedora-es
+
+# A throwaway Neo4j. The password is set through the image's own variable
+# because the server refuses to start with the default one still in place, and
+# the heap is capped so the container does not take a third of the machine.
+neo4j-up:
+	docker run -d --name seedora-neo4j -p 17687:7687 -p 17474:7474 \
+		-e NEO4J_AUTH=neo4j/seedora-test \
+		-e NEO4J_server_memory_heap_max__size=512m \
+		neo4j:5
+	@echo "waiting for Neo4j…"
+	@until docker exec seedora-neo4j cypher-shell -u neo4j -p seedora-test "RETURN 1" >/dev/null 2>&1; do sleep 2; done
+	@echo "neo4j://neo4j:seedora-test@127.0.0.1:17687"
+
+neo4j-down:
+	docker rm -f seedora-neo4j
+
+# The DynamoDB emulator. It answers the same API as the service, which is what
+# makes the driver testable at all: the real thing needs an account and bills
+# per request.
+dynamo-up:
+	docker run -d --name seedora-dynamo -p 18000:8000 amazon/dynamodb-local:latest
+	@echo "waiting for DynamoDB…"
+	@until curl -s -o /dev/null http://127.0.0.1:18000; do sleep 1; done
+	@echo "dynamodb://local:local@127.0.0.1:18000/?region=us-east-1"
+
+dynamo-down:
+	docker rm -f seedora-dynamo
+
+# A throwaway Redis. Database 0 of it is one these tests flush.
+redis-up:
+	docker run -d --name seedora-redis -p 16379:6379 redis:7-alpine
+	@echo "waiting for Redis…"
+	@until docker exec seedora-redis redis-cli PING >/dev/null 2>&1; do sleep 1; done
+	@echo "redis://127.0.0.1:16379/0"
+
+redis-down:
+	docker rm -f seedora-redis
+
+# A throwaway Firebird. The database is a file inside the container and the DSN
+# carries its path, which is why the URL below has two slashes: one ends the
+# host, and the other starts an absolute path.
+firebird-up:
+	docker run -d --name seedora-firebird -p 13050:3050 \
+		-e FIREBIRD_ROOT_PASSWORD=seedora -e FIREBIRD_DATABASE=seedora_test.fdb \
+		firebirdsql/firebird:5
+	@echo "waiting for Firebird…"
+	@until docker logs seedora-firebird 2>&1 | grep -q "Starting Firebird"; do sleep 1; done
+	@echo "firebird://SYSDBA:seedora@127.0.0.1:13050//var/lib/firebird/data/seedora_test.fdb"
+
+firebird-down:
+	docker rm -f seedora-firebird
+
+# A throwaway Oracle Free. The image creates an application user and a pluggable
+# database for it, which is what the DSN names — connecting as SYSDBA would put
+# the test tables in the container's own schema.
+oracle-up:
+	docker run -d --name seedora-oracle -p 11521:1521 \
+		-e ORACLE_PASSWORD=seedora -e APP_USER=seedora -e APP_USER_PASSWORD=seedora \
+		gvenzl/oracle-free:23-slim
+	@echo "waiting for Oracle…"
+	@until docker logs seedora-oracle 2>&1 | grep -q "DATABASE IS READY TO USE"; do sleep 5; done
+	@echo "oracle://seedora:seedora@127.0.0.1:11521/FREEPDB1"
+
+oracle-down:
+	docker rm -f seedora-oracle
 
 # A throwaway MySQL to develop and test the driver against. The port is not
 # 3306, so it cannot collide with one already running on the machine.

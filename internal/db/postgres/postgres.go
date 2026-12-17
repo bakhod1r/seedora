@@ -161,6 +161,9 @@ func (d *Driver) Introspect(ctx context.Context) (*model.Schema, error) {
 	if err := d.loadUniqueIndexes(ctx, byName); err != nil {
 		return nil, err
 	}
+	if err := d.loadIndexes(ctx, byName); err != nil {
+		return nil, err
+	}
 	if err := d.loadChecks(ctx, byName); err != nil {
 		return nil, err
 	}
@@ -393,6 +396,55 @@ ORDER BY c.relname, con.conname, k.ord`
 // exactly the schemas that lean on them hardest. An index over `lower(col)`
 // constrains the folded value, which raw distinctness does not deliver — "Bob"
 // and "bob" are two values and one key.
+// loadIndexes records every index on the table, which is a different question
+// from loadUniqueIndexes above: that one asks what constrains a generator, this
+// one asks what a load has to maintain while it writes.
+//
+// Nothing is dropped and nothing is rebuilt. The statement that recreates each
+// index comes from pg_get_indexdef, so the advice can quote the engine's own
+// spelling rather than a reconstruction of it.
+func (d *Driver) loadIndexes(ctx context.Context, byName map[string]*model.Table) error {
+	const q = `
+SELECT c.relname                     AS table_name,
+       ic.relname                    AS index_name,
+       i.indisunique,
+       i.indisprimary,
+       pg_get_indexdef(i.indexrelid) AS indexdef,
+       COALESCE(array_agg(a.attname ORDER BY k.ord) FILTER (WHERE a.attname IS NOT NULL), '{}') AS columns
+FROM pg_index i
+JOIN pg_class c      ON c.oid = i.indrelid
+JOIN pg_class ic     ON ic.oid = i.indexrelid
+JOIN pg_namespace n  ON n.oid = c.relnamespace
+LEFT JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast', 'crdb_internal', 'pg_extension')
+GROUP BY c.relname, ic.relname, i.indisunique, i.indisprimary, i.indexrelid
+ORDER BY c.relname, ic.relname`
+
+	rows, err := d.conn.Query(ctx, q)
+	if err != nil {
+		return fmt.Errorf("read indexes: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var table, index, def string
+		var unique, primary bool
+		var columns []string
+		if err := rows.Scan(&table, &index, &unique, &primary, &def, &columns); err != nil {
+			return err
+		}
+		t, ok := byName[table]
+		if !ok {
+			continue
+		}
+		t.Indexes = append(t.Indexes, &model.Index{
+			Name: index, Columns: columns, Unique: unique, Primary: primary, Def: def,
+		})
+	}
+	return rows.Err()
+}
+
 func (d *Driver) loadUniqueIndexes(ctx context.Context, byName map[string]*model.Table) error {
 	const q = `
 SELECT n.nspname                                        AS table_schema,

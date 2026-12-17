@@ -1,0 +1,402 @@
+name: engines
+
+# The engine suite is separate from `test.yml` on purpose. That one runs on
+# every push and has to stay fast; this one starts a database server per engine
+# and is the slowest thing in the repository.
+#
+# A row moves from "written" to "tested" in the README when its job here goes
+# green, and not before.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'internal/db/**'
+      - 'tests/**'
+      - '.github/workflows/engines.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: engines-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sqlserver:
+    name: SQL Server
+    runs-on: ubuntu-latest
+
+    services:
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: 'Y'
+          MSSQL_SA_PASSWORD: 'Seedora!Passw0rd'
+          MSSQL_PID: Developer
+        ports: ['1433:1433']
+        # The image ships no health command that works without the tools path,
+        # so readiness is waited for in a step below rather than declared here.
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The server takes tens of seconds to accept connections, and a test that
+      # arrives early fails as though the driver were wrong.
+      - name: Wait for SQL Server
+        run: |
+          for _ in $(seq 1 60); do
+            if docker run --rm --network host mcr.microsoft.com/mssql-tools18 \
+                /opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1,1433 \
+                -U sa -P 'Seedora!Passw0rd' -Q "SELECT 1" >/dev/null 2>&1; then
+              echo "up"; exit 0
+            fi
+            sleep 5
+          done
+          echo "SQL Server never accepted a connection"; exit 1
+
+      # The whole suite, not just the engine tests: a driver that breaks a
+      # shared assumption breaks them somewhere else.
+      #
+      # A DSN that is set but does not work is a failure rather than a skip, so
+      # this job cannot go green without having run.
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          SEEDORA_TEST_SQLSERVER: 'sqlserver://sa:Seedora!Passw0rd@127.0.0.1:1433?database=master'
+
+  clickhouse:
+    name: ClickHouse
+    runs-on: ubuntu-latest
+
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.8-alpine
+        env:
+          CLICKHOUSE_PASSWORD: seedora
+          CLICKHOUSE_DB: seedora_test
+        ports: ['9000:9000', '8123:8123']
+        options: >-
+          --health-cmd "clickhouse-client --password seedora -q 'SELECT 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The driver's own live tests rather than the suite under tests/: that one
+      # is written around foreign keys and a transaction that unwinds, and
+      # ClickHouse has neither. What it does have — inline enums, dictionary
+      # encodings, materialised columns, a decimal the protocol will not take a
+      # float for, and a Rollback that cannot undo anything — is what these
+      # test.
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          SEEDORA_TEST_CLICKHOUSE: 'clickhouse://default:seedora@127.0.0.1:9000/seedora_test'
+
+  trino:
+    name: Trino
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # Not a service container: the stock image carries no connector that
+      # accepts a write, and a service cannot be given a file. What a statement
+      # may do here is the connector's answer rather than Trino's, so a
+      # coordinator with nothing writable behind it would test nothing.
+      - name: Start Trino with a memory catalog
+        run: |
+          printf 'connector.name=memory\n' > memory.properties
+          docker run -d --name trino -p 8080:8080 trinodb/trino:483
+          ready() {
+            for _ in $(seq 1 60); do
+              docker exec trino trino --execute "SELECT 1" >/dev/null 2>&1 && return 0
+              sleep 5
+            done
+            return 1
+          }
+          ready || { echo "Trino never came up"; docker logs trino | tail -50; exit 1; }
+          # Copied in rather than bind mounted, so this reads the same way as
+          # `make trino-up`, which cannot assume the directory is shared with a
+          # local Docker VM.
+          docker cp memory.properties trino:/etc/trino/catalog/memory.properties
+          docker restart trino
+          ready || { echo "Trino did not come back with the catalog"; docker logs trino | tail -50; exit 1; }
+          docker exec trino trino --execute "CREATE SCHEMA IF NOT EXISTS memory.seedora_test" >/dev/null
+
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          SEEDORA_TEST_TRINO: 'trino://test@127.0.0.1:8080?catalog=memory&schema=seedora_test'
+
+  mongodb:
+    name: MongoDB (${{ matrix.deployment }})
+    runs-on: ubuntu-latest
+
+    # Both deployments, because the driver takes a different path on each and
+    # both are real. A standalone has no oplog and so no transactions — what
+    # most local development runs — and a replica set has them. Testing only one
+    # leaves half the driver unrun.
+    strategy:
+      fail-fast: false
+      matrix:
+        deployment: [standalone, replicaset]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Start MongoDB
+        run: |
+          if [ "${{ matrix.deployment }}" = "replicaset" ]; then
+            docker run -d --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          else
+            docker run -d --name mongo -p 27017:27017 mongo:7
+          fi
+          for _ in $(seq 1 60); do
+            docker exec mongo mongosh --quiet --eval "db.adminCommand({ping:1}).ok" >/dev/null 2>&1 && break
+            sleep 2
+          done
+          if [ "${{ matrix.deployment }}" = "replicaset" ]; then
+            docker exec mongo mongosh --quiet --eval \
+              "rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27017'}]})" >/dev/null
+            for _ in $(seq 1 60); do
+              docker exec mongo mongosh --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true && break
+              sleep 2
+            done
+          fi
+
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          SEEDORA_TEST_MONGODB: 'mongodb://127.0.0.1:27017/seedora_test?directConnection=true'
+
+  cassandra:
+    name: Cassandra
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # Not a service container: the keyspace has to be created before the
+      # tests can name one, and a service cannot be given a command to run
+      # after it is healthy.
+      - name: Start Cassandra
+        run: |
+          docker run -d --name cassandra -p 9042:9042 \
+            -e CASSANDRA_CLUSTER_NAME=seedora -e HEAP_NEWSIZE=128M -e MAX_HEAP_SIZE=1G \
+            cassandra:5
+          for _ in $(seq 1 60); do
+            if docker exec cassandra cqlsh -e "SELECT release_version FROM system.local" >/dev/null 2>&1; then
+              docker exec cassandra cqlsh -e \
+                "CREATE KEYSPACE IF NOT EXISTS seedora_test WITH replication = {'class':'SimpleStrategy','replication_factor':1}" >/dev/null
+              echo "up"; exit 0
+            fi
+            sleep 5
+          done
+          echo "Cassandra never came up"; docker logs cassandra | tail -50; exit 1
+
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          SEEDORA_TEST_CASSANDRA: 'cassandra://127.0.0.1:9042/seedora_test'
+
+  elasticsearch:
+    name: Elasticsearch
+    runs-on: ubuntu-latest
+
+    services:
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: 'false'
+          ES_JAVA_OPTS: '-Xms512m -Xmx1g'
+        ports: ['9200:9200']
+        options: >-
+          --health-cmd "curl -sf http://localhost:9200/_cluster/health"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          SEEDORA_TEST_ELASTICSEARCH: 'elasticsearch://127.0.0.1:9200'
+
+  neo4j:
+    name: Neo4j
+    runs-on: ubuntu-latest
+
+    services:
+      neo4j:
+        image: neo4j:5
+        env:
+          NEO4J_AUTH: neo4j/seedora-test
+          NEO4J_server_memory_heap_max__size: 512m
+        ports: ['7687:7687', '7474:7474']
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p seedora-test 'RETURN 1'"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          SEEDORA_TEST_NEO4J: 'neo4j://neo4j:seedora-test@127.0.0.1:7687'
+
+  dynamodb:
+    name: DynamoDB
+    runs-on: ubuntu-latest
+
+    services:
+      dynamodb:
+        image: amazon/dynamodb-local:latest
+        ports: ['8000:8000']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The emulator answers the same API as the service. The real thing needs
+      # an account and bills per request, so this is as close as CI gets.
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          SEEDORA_TEST_DYNAMODB: 'dynamodb://local:local@127.0.0.1:8000/?region=us-east-1'
+
+  redis:
+    name: Redis
+    runs-on: ubuntu-latest
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          SEEDORA_TEST_REDIS: 'redis://127.0.0.1:6379/0'
+
+  firebird:
+    name: Firebird
+    runs-on: ubuntu-latest
+
+    services:
+      firebird:
+        image: firebirdsql/firebird:5
+        env:
+          FIREBIRD_ROOT_PASSWORD: seedora
+          FIREBIRD_DATABASE: seedora_test.fdb
+        ports: ['3050:3050']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The shared suite under tests/ rather than a driver-specific one: this is
+      # a relational engine that keeps the transactional promise, so it answers
+      # the same questions every other relational engine does.
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          SEEDORA_TEST_FIREBIRD: 'firebird://SYSDBA:seedora@127.0.0.1:3050//var/lib/firebird/data/seedora_test.fdb'
+
+  oracle:
+    name: Oracle
+    runs-on: ubuntu-latest
+
+    services:
+      oracle:
+        image: gvenzl/oracle-free:23-slim
+        env:
+          ORACLE_PASSWORD: seedora
+          APP_USER: seedora
+          APP_USER_PASSWORD: seedora
+        ports: ['1521:1521']
+        options: >-
+          --health-cmd healthcheck.sh
+          --health-interval 20s
+          --health-timeout 10s
+          --health-retries 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          SEEDORA_TEST_ORACLE: 'oracle://seedora:seedora@127.0.0.1:1521/FREEPDB1'

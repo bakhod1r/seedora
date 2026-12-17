@@ -384,8 +384,21 @@ ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX`
 		}
 		if k.index == "PRIMARY" {
 			t.PrimaryKey = append(t.PrimaryKey, cols[k]...)
+			t.Indexes = append(t.Indexes, &model.Index{
+				Name: k.index, Columns: cols[k], Unique: true, Primary: true,
+			})
 			continue
 		}
+		// Recorded whether or not it constrains a generator: what the index
+		// does to a load is the same either way, and naming it is what lets
+		// Seedora point at the ones worth dropping around a large run.
+		//
+		// No Def: MySQL has no statement that renders one index, and rebuilding
+		// from the column list alone would lose a prefix length, a descending
+		// key, or a functional expression.
+		t.Indexes = append(t.Indexes, &model.Index{
+			Name: k.index, Columns: cols[k], Unique: uniq[k],
+		})
 		// Only a single-column unique index constrains one generator; a
 		// composite one is a constraint across columns the seeder cannot honour
 		// by making any single value unique.

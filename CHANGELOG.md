@@ -10,62 +10,192 @@ it.
 
 ## [Unreleased]
 
-## [0.9.0] — 2026-09-28
-
 ### Added
 
-- **Stop a running seed.** A Stop button sits beside Seed while a run is in
-  flight (`POST /api/seed/cancel`). The run's transaction is rolled back and
-  the page reports "Run stopped".
+- **Three more ways to install it.** `install.sh` works out the platform,
+  downloads the matching archive, and verifies it against the release's
+  `checksums.txt` — refusing to install anything it cannot check, and never
+  reaching for `sudo` inside a pipe from the internet. A Homebrew formula is
+  rendered from those same checksums at release time, attached to the release,
+  and pushed to a tap when one is configured. And there is a `Dockerfile`: the
+  image carries the standard engine set, takes `--build-arg TAGS=` for the
+  others, runs as a non-root user, and is published to GHCR for amd64 and arm64.
 
-### Fixed
+- **Index advice.** A run of 100,000 rows or more into a table with secondary
+  indexes now names them, and prints the `DROP` and the `CREATE` that puts each
+  back. The `CREATE` is the engine's own spelling where the catalog can produce
+  one — Postgres and SQLite — and is left out rather than reconstructed where it
+  cannot, since a rebuild statement that quietly loses a prefix length or a
+  partial predicate is worse than none. The seed dialog says the same thing.
 
-- **MySQL unique columns respect case-insensitive collations.** Under a `_ci`
-  collation (the default) MySQL treats "Bob" and "bob" as one value; the
-  seeder now does too, instead of generating both and failing on the second.
+  It suggests and never acts, and there is no flag that would. A unique index is
+  never named, because the run relies on it to catch a collision; nor is a
+  primary key. Dropping an index this tool did not create is a decision about
+  somebody's database, not about a load.
 
-## [0.8.1] — 2026-09-28
+- **The schema editor's dialogs are covered in a real browser.** `tests/browser/`
+  drove the diagram and the seeding run but never opened the dialog that writes
+  DDL, which made the largest surface the least tested one. `schema_test.py`
+  sketches a table and applies it, reads the SQL and presses Cancel, adds and
+  drops a column on an existing table, takes a drop back, checks that a refused
+  batch reports every problem and renders no SQL, and imports a `.sql` file —
+  asserting that the tables the database already has are dropped from the batch.
+- **The context menus are covered too.** `menu_test.py` drives the canvas, card,
+  and line menus, runs an item from each, and checks the two things that have to
+  hold together: the application's menu opens and the browser's own is
+  suppressed. A draft card is the exception and is asserted as one — it has no
+  menu, and the browser keeps its.
+- **A schema change is refused while a run is in flight**, and now something
+  says so. The guard lives in the handler, not in the page that hides the
+  control, and no test had ever reached it.
 
-### Fixed
-
-- **A self-reference loop stays in its corridor.** It grew past the gap
-  between columns and ran under the next column's card.
-
-### Security
-
-- apache/thrift v0.24.0.
-
-## [0.8.0] — 2026-09-28
+- **SQL Server is tested, not just written.** `make mssql-up` starts one, the
+  integration suite runs against it through `SEEDORA_TEST_SQLSERVER`, and a new
+  `engines` workflow runs the whole suite against a 2022 container. It is the
+  first engine outside the Postgres and MySQL families to be exercised against a
+  live server, and it needed no change to `db.Driver` — which is the useful part
+  of the result. Its README row moved with the job that proves it.
+- **ClickHouse is tested too**, by the driver's own live tests rather than by
+  the shared suite — that one is written around foreign keys and a transaction
+  that unwinds, and this engine has neither. `make clickhouse-up` starts one and
+  the `engines` workflow runs them. They cover introspection of the types no
+  other engine has, a full `seed.Run`, and the `Rollback` that must refuse: it
+  returns an error naming the rows already written, and until now nothing had
+  ever checked that against a live server.
+- **Trino is tested**, against a `memory` catalog — the stock image carries no
+  connector that accepts a write, and what a statement may do there is the
+  connector's answer rather than Trino's. `make trino-up` sets one up. The
+  driver needed no fix: its `Rollback` already refused and named the rows
+  already written, and a `DELETE` the connector declines already pointed at the
+  connector. Both are now checked against a live coordinator rather than
+  asserted in a comment.
+- **MongoDB is tested**, on both deployments it behaves differently on: a
+  standalone with no transactions and a single-node replica set with them.
+  `make mongo-up` and `make mongo-rs-up` start them, and the CI job runs the
+  matrix. The tests read which deployment is on the other end and assert the
+  behaviour correct for it. This is the only driver that infers a schema by
+  sampling documents, and that inference had never run.
+- **Cassandra is tested**, against 5.0, and ScyllaDB rides on the same tests:
+  same protocol, same catalog. `make cassandra-up` starts one. Of the
+  non-relational engines this is the one that fits the model almost unchanged —
+  `system_schema` is a real catalog and nothing is inferred — so the tests are
+  about the two things that do not fit: a compound primary key whose spelling
+  order is not the column order, and a `Rollback` that cannot undo anything
+  because CQL has no transaction.
+- **Elasticsearch is tested**, against 8.15. `make elastic-up` starts one. An
+  index's mapping is a real declared schema, so the tests are about what that
+  schema does not have — no keys, no NOT NULL, nothing inferred — and about the
+  two things `_bulk` gets wrong quietly: a per-document rejection behind a 200,
+  and documents that are not searchable until a refresh.
+- **An address column now has a generator.** `inet` on Postgres and `ip` on
+  Elasticsearch classified as nothing, and an unrecognised type is skipped — so
+  the column was left out of every row on one engine and rejected document by
+  document on the other. Both now infer an IPv4 generator.
+- **Neo4j is tested**, against 5. `make neo4j-up` starts one. It is the only
+  engine on the non-relational list with a real transaction, so the tests check
+  that a rollback unwinds rather than taking the comment's word for it, and that
+  a relationship type is refused for seeding — a relationship needs two endpoint
+  nodes and a row of generated values names neither.
+- **DynamoDB and Redis are tested**, which is the last two of the non-relational
+  list. `make dynamo-up` starts the emulator — the same API the service answers —
+  and `make redis-up` a Redis. The Redis tests are mostly about `Introspect`
+  refusing: there is no catalog, and inventing tables from key prefixes would be
+  a fabrication the user could not tell from a real one.
+- **Firebird is tested**, against 5.0, and by the shared suite rather than a
+  driver-specific one: it is relational and keeps the transactional promise, so
+  it answers the same questions the other relational engines do. `make
+  firebird-up` starts one. It passed without a driver fix. The suite's helpers
+  now find a table and a column whatever case the engine keeps its names in,
+  because Firebird folds an unquoted identifier to upper case and that is the
+  name, not a display choice.
+- **Oracle is tested**, against the 23 Free image and by the shared suite.
+  `make oracle-up` starts one.
+- **A checklist for the engines CI cannot reach.**
+  `docs/verifying-a-cloud-engine.md` says what to run against each of them, what
+  counts as a pass, and how to report it. That is now the whole remaining list,
+  and each is untestable for its own reason: Snowflake, BigQuery and Databricks
+  bill per run; Redshift and Aurora are managed services with no container;
+  Vertica's community image is no longer public, and the one that still pulls is
+  an operator payload with no entrypoint and no `admintools`; SAP HANA Express is
+  a 13 GB amd64 image wanting 8 GB of RAM, which is more disk than a hosted
+  runner has. "Tested" is a claim about these that only a person can make.
 
 ### Changed
 
-- **The UI asks for a per-launch access token.** `seedora ui` prints a link
-  carrying `?token=`; opening it sets an HttpOnly, SameSite=Strict cookie.
-  Every API request without the cookie or an `Authorization: Bearer` header
-  gets 401, so `--host 0.0.0.0` no longer hands truncate and DDL to anyone on
-  the network. What to do: open the printed link instead of typing the bare
-  address; a bookmarked address shows a locked page until you do.
+- The browser tests' fixtures moved to `tests/browser/conftest.py` and the
+  schema tests got a server and a database of their own. They apply DDL, and
+  sharing a database would make each suite's result depend on whether the other
+  ran first.
 
 ### Fixed
 
-- **Postgres tables with the same name in two schemas no longer merge.** The
-  table kept is the one an unqualified name resolves to (`search_path`); its
-  columns, keys and constraints no longer pick up the other schema's.
-- **MySQL passwords are hidden.** A scheme-less DSN (`user:pass@tcp(host)/db`)
-  showed its password in the UI and was written to disk with
-  `keep_password: false`. Query-parameter passwords are stripped too.
-- **Preview and Connect wait for a running seed.** They used the connection
-  the run held, and their ROLLBACK could break the seed's transaction.
-- **A dry run on YugabyteDB writes nothing.** YugabyteDB commits a COPY in
-  batches outside the enclosing transaction, so the rollback left the rows in
-  place. Seedora now turns that batching off for its session.
-- **Text limits count characters, not bytes,** so multi-byte text is no longer
-  cut mid-character or rejected by `varchar(n)`.
-
-### Security
-
-- grpc v1.83.2 (GO-2026-6348), aws-sdk-go-v2 s3 v1.113.4 and eventstream
-  v1.7.20 (GO-2026-5764).
+- **A sole primary key column is now treated as unique.** A relational catalog
+  usually carries a unique index for it and this changes nothing there. Where
+  there is none — DynamoDB's key schema, a Redis key template, a document store
+  — it was the only statement of uniqueness available and nothing used it, so
+  the generator repeated keys. On an engine that enforces them that is a failed
+  insert; on a key-value store it is a silent overwrite, which is how a run
+  reported 500 rows and left 388 behind. A compound key is unchanged: the pair
+  is what is unique, and the seeder already assigns those as pairs.
+- **An Oracle `NUMBER` column was filled with a UUID.** `number` is not a
+  spelling inference knows, and an unclassified column is matched on its name
+  alone — so `id NUMBER` matched "id", which means a UUID nearly everywhere
+  else, and the run died with `ORA-01722`. Oracle's type names are normalised
+  now, with the scale deciding whether a `NUMBER` is a whole number or not.
+- **A DynamoDB `number` key attribute was filled with words**, and the service
+  refused the write with `Type mismatch for key`. The attribute vocabulary —
+  `string`, `number`, `binary` — is not the ANSI spellings inference classifies
+  on, and a key may not be skipped, so it got the unclassified text fallback.
+- **A Neo4j `Long` property was filled with words.** Cypher's type names —
+  `String`, `Long`, `DateTime` — are not the ANSI spellings inference
+  classifies on, and a property the database reports as mandatory is unskipped
+  and given a generator anyway, which for an unclassified type is a text one.
+  Neo4j is schemaless and stores what it is handed, so nothing failed and the
+  graph was quietly wrong. The types are normalised now; list types are still
+  left alone, since no scalar generator produces a list and an absent property
+  beats a wrong one.
+- **Every non-ANSI Elasticsearch field was left out of every document.** The
+  driver reported the mapping's own type names — `keyword`, `long`, `ip`,
+  `scaled_float` — and inference classifies on the conventional SQL names. An
+  unrecognised type is not merely unclassified: it is skipped, so those fields
+  were absent from everything the seeder wrote. The type is normalised now, and
+  `Column.Native` still carries the mapping's name.
+- **`--truncate` could empty nothing on Elasticsearch, and say it worked.**
+  Delete-by-query only sees documents that are searchable, and one written by
+  `_bulk` is not searchable until a refresh — up to a second later. A run
+  following a recent one therefore kept the old documents and added to them. The
+  index is refreshed before the delete now.
+- **A decimal or a UUID column could not be seeded on Cassandra.** gocql
+  marshals a CQL `decimal` from `inf.Dec` and a `uuid` from `gocql.UUID`, and
+  from nothing else; the generator produces a float64 and a google/uuid value,
+  so each failed the entire write with `can not marshal float64 into decimal`
+  and `can not marshal uuid.UUID into uuid`. Between them that is every money
+  column and every key column in a schema that uses them. Both are converted per
+  column now, and the decimal is built from the value as it reads rather than
+  from the binary float nearest to it.
+- **A standalone MongoDB could not be seeded at all.** The driver documents a
+  fallback for deployments with no transactions — most local development runs
+  one — but the fallback was never taken: `StartSession` and `StartTransaction`
+  are client-side bookkeeping and succeed on a standalone, and the refusal only
+  arrives on the first write, as `Transaction numbers are only allowed on a
+  replica set member or mongos`. The deployment is now asked once, at connect
+  time, with `hello`.
+- **Every MongoDB string field came back without a generator.** The driver
+  reported the BSON spelling — `string`, `int`, `bool` — and inference
+  classifies on the conventional SQL names, so the commonest field in any
+  document database was unclassified and left to be mapped by hand. The type is
+  normalised now; `Column.Native` still carries the BSON name, which is the
+  vocabulary a `$jsonSchema` validator uses.
+- **A decimal column could not be seeded on ClickHouse.** The generator produces
+  a float for a `DECIMAL`, and ClickHouse's native protocol has no conversion
+  for one: `converting float64 to Decimal(10, 2) is unsupported` failed the
+  whole batch, which is every money column in every schema that has one. The
+  driver now converts per column, `Nullable(Decimal)` and a NULL included. Found
+  by running the driver against a real server for the first time.
+- **CI ran `node --test tests/ui/`**, the invocation 0.7.0 fixed in the
+  Makefile. It works only because the workflow pins Node 20; from 24 on the
+  directory resolves as a module and the step fails before running a test. It
+  globs the files, the way `make test-js` does.
 
 ## [0.7.0] — 2026-08-22
 

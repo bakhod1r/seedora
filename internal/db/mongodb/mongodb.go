@@ -44,6 +44,10 @@ func init() {
 type Driver struct {
 	client *mongo.Client
 	db     *mongo.Database
+	// transactional says whether this deployment can run a transaction at all.
+	// It is asked once, at connect time, because the answer is a property of
+	// the deployment rather than of any one run.
+	transactional bool
 }
 
 func open(ctx context.Context, dsn string) (db.Driver, error) {
@@ -62,7 +66,35 @@ func open(ctx context.Context, dsn string) (db.Driver, error) {
 		_ = client.Disconnect(ctx)
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-	return &Driver{client: client, db: client.Database(name)}, nil
+	return &Driver{
+		client:        client,
+		db:            client.Database(name),
+		transactional: supportsTransactions(ctx, client),
+	}, nil
+}
+
+// supportsTransactions asks the server what kind of deployment it is.
+//
+// It has to be asked rather than attempted: StartSession and StartTransaction
+// both succeed on a standalone mongod — they are client-side bookkeeping — and
+// the refusal only arrives on the first write, as "Transaction numbers are only
+// allowed on a replica set member or mongos". By then the run has begun, and
+// the fallback this driver documents would never be taken.
+//
+// A replica set reports a setName; a mongos reports msg=isdbgrid. Anything
+// else, including a server that will not answer, is treated as having no
+// transactions: writing without one is the documented fallback, and it works
+// everywhere.
+func supportsTransactions(ctx context.Context, client *mongo.Client) bool {
+	var hello struct {
+		SetName string `bson:"setName"`
+		Msg     string `bson:"msg"`
+	}
+	err := client.Database("admin").RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&hello)
+	if err != nil {
+		return false
+	}
+	return hello.SetName != "" || hello.Msg == "isdbgrid"
 }
 
 // databaseFromURI pulls the database out of a mongodb:// URI. url.Parse would
@@ -224,7 +256,7 @@ func declared(opts bson.Raw) []*model.Column {
 		}
 		out = append(out, &model.Column{
 			Name:     name,
-			Type:     typ,
+			Type:     normalize(typ),
 			Native:   typ,
 			Nullable: !required[name],
 		})
@@ -291,7 +323,7 @@ func (d *Driver) sample(ctx context.Context, name string) ([]*model.Column, erro
 		}
 		out = append(out, &model.Column{
 			Name:   key,
-			Type:   typ,
+			Type:   normalize(typ),
 			Native: typ,
 			// Present in every document sampled is the strongest statement the
 			// data can make, and it is still weaker than a validator's
@@ -301,6 +333,42 @@ func (d *Driver) sample(ctx context.Context, name string) ([]*model.Column, erro
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+// normalize maps a BSON type name onto the conventional SQL name for the same
+// thing, the way every other driver here does.
+//
+// Inference classifies on the type name and knows the ANSI spellings, so
+// `string` — the commonest field in any document database — came out
+// unclassified and left every text field in the schema without a generator.
+// The BSON name is kept in Column.Native, so the vocabulary the validator uses
+// is not lost.
+func normalize(bsonType string) string {
+	switch bsonType {
+	case "string", "objectId", "regex", "javascript", "symbol":
+		return "text"
+	case "int":
+		return "integer"
+	case "long":
+		return "bigint"
+	case "double":
+		return "double"
+	case "decimal":
+		return "decimal"
+	case "bool":
+		return "boolean"
+	case "date", "timestamp":
+		return "timestamp"
+	case "object", "array":
+		return "json"
+	case "binData":
+		return "binary"
+	default:
+		// Including "null" and "any", which say nothing about the value: there
+		// is no conventional name to map them onto, and inference reporting
+		// them as unknown is the honest outcome.
+		return bsonType
+	}
 }
 
 // bsonTypeName is the type name as a $jsonSchema would spell it, so a sampled
@@ -347,6 +415,9 @@ func bsonTypeName(t bson.Type) string {
 // most local development runs one — so the fallback is to write without a
 // transaction, and Rollback reports which of the two this run got.
 func (d *Driver) Begin(ctx context.Context) (db.Tx, error) {
+	if !d.transactional {
+		return &Tx{db: d.db}, nil
+	}
 	sess, err := d.client.StartSession()
 	if err != nil {
 		return &Tx{db: d.db}, nil

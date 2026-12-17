@@ -194,7 +194,7 @@ func (d *Driver) describe(ctx context.Context, name string) (*model.Table, error
 		typ := declared[name]
 		t.PrimaryKey = append(t.PrimaryKey, name)
 		t.Columns = append(t.Columns, &model.Column{
-			Name: name, Type: typ, Native: typ,
+			Name: name, Type: normalize(typ), Native: typ,
 			// A key attribute is required on every item, which is the one NOT
 			// NULL DynamoDB actually enforces.
 			Nullable: false,
@@ -247,10 +247,40 @@ func (d *Driver) sample(ctx context.Context, t *model.Table) error {
 	sort.Strings(order)
 	for _, name := range order {
 		t.Columns = append(t.Columns, &model.Column{
-			Name: name, Type: kinds[name], Native: kinds[name], Nullable: true,
+			Name: name, Type: normalize(kinds[name]), Native: kinds[name], Nullable: true,
 		})
 	}
 	return nil
+}
+
+// normalize maps DynamoDB's attribute vocabulary onto the conventional SQL
+// name for the same thing, the way every other driver here does.
+//
+// Inference classifies on the type name, and `string` and `number` are not
+// among the spellings it knows. For a key attribute the consequence is a failed
+// run rather than a quiet one: a key may not be skipped, so it is given the
+// unclassified fallback — a text generator — and the service rejects the write
+// with `Type mismatch for key`. Column.Native keeps the S/N/B vocabulary.
+//
+// A set is left alone on purpose: no scalar generator produces one, and an
+// attribute absent from the written items is better than one holding the wrong
+// shape.
+func normalize(typ string) string {
+	switch typ {
+	case "string":
+		return "text"
+	case "number":
+		return "numeric"
+	case "binary":
+		return "binary"
+	case "bool":
+		return "boolean"
+	case "map", "list":
+		return "json"
+	default:
+		// "set", "null", "unknown", and anything a future API version adds.
+		return typ
+	}
 }
 
 func attributeType(t types.ScalarAttributeType) string {

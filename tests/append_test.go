@@ -70,7 +70,7 @@ func TestAppendDestroysNothing(t *testing.T) {
 			// Even with the plan asking for truncation, which describes a run
 			// that starts from empty.
 			p := planFor(tg, 100, 0)
-			p.Tables["users"].Truncate = true
+			tablePlan(p, "users").Truncate = true
 			if _, err := seed.Run(t.Context(), tg.driver, tg.schema, p,
 				seed.Options{Append: true, Seed: 5}); err != nil {
 				t.Fatal(err)

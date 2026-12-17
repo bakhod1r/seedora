@@ -107,13 +107,13 @@ func inferColumn(s *model.Schema, t *model.Table, c *model.Column) *ColumnPlan {
 		}
 		cp := &ColumnPlan{Generator: string(kind), Confidence: conf, Why: why}
 		applyBounds(cp, c, class)
-		finish(cp, c)
+		finish(cp, t, c)
 		return cp
 	}
 
 	cp := typeOnly(class, c)
 	applyBounds(cp, c, class)
-	finish(cp, c)
+	finish(cp, t, c)
 	return cp
 }
 
@@ -250,6 +250,16 @@ func fitsClass(k sschema.Kind, class Class) bool {
 // typeOnly is the proposal when the name said nothing. The type still narrows
 // it enough to produce loadable data, which is the bar for Medium.
 func typeOnly(class Class, c *model.Column) *ColumnPlan {
+	// An address type is a string to every classifier and a strict format to
+	// the engine: Postgres rejects a sentence in an `inet` and Elasticsearch
+	// rejects one in an `ip`. The type name is the only thing that says so,
+	// since there is no class for it.
+	switch strings.ToLower(c.Type) {
+	case "inet", "ip", "cidr":
+		return &ColumnPlan{Generator: string(sschema.KindIPv4), Confidence: Medium,
+			Why: "ip address column"}
+	}
+
 	switch class {
 	case ClassUUID:
 		return &ColumnPlan{Generator: string(sschema.KindUUID), Confidence: Medium,
@@ -403,8 +413,15 @@ func checkPattern(expr, col string) (string, bool) {
 }
 
 // finish applies the facts that hold whatever the generator is.
-func finish(cp *ColumnPlan, c *model.Column) {
-	if c.Unique {
+func finish(cp *ColumnPlan, t *model.Table, c *model.Column) {
+	// The sole primary key column is unique whether or not the catalog says so
+	// in a unique index. On a relational engine the index is usually there and
+	// this changes nothing; where there is none — a key schema, a key template,
+	// a document store — it is the only statement of uniqueness available, and
+	// without it the generator repeats a key. What that costs depends on the
+	// engine: a duplicate insert on one, and on a key-value store a silent
+	// overwrite, so a run that reports 500 rows leaves 388 behind.
+	if c.Unique || (len(t.PrimaryKey) == 1 && t.PrimaryKey[0] == c.Name) {
 		cp.Unique = true
 	}
 	// A column with nothing to fill it and nothing behind it to fill itself is

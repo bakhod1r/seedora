@@ -44,6 +44,33 @@ type Table struct {
 	// them generates data the database then refuses, and the refusal arrives
 	// mid-load rather than at planning time.
 	Checks []*Check `json:"checks,omitempty"`
+	// Indexes are the table's secondary indexes, where the driver can read
+	// them. They change nothing about what is generated: every row is written
+	// through them, which is what a large load pays for, and naming them is
+	// what lets Seedora say so. A driver that cannot read them leaves this
+	// empty, and the advice simply is not offered.
+	Indexes []*Index `json:"indexes,omitempty"`
+}
+
+// Index is one index on a table, as the catalog spells it.
+//
+// Unique and Primary are the two that must never be dropped around a load: the
+// run depends on them to catch a collision, and dropping a primary key is not a
+// performance decision. Everything else is a candidate for the advice in
+// internal/plan, which names them and renders the pair of statements — and does
+// not run either.
+type Index struct {
+	Name    string   `json:"name"`
+	Columns []string `json:"columns,omitempty"`
+	Unique  bool     `json:"unique,omitempty"`
+	// Primary marks the index behind the primary key, which several engines
+	// report as an ordinary index.
+	Primary bool `json:"primary,omitempty"`
+	// Def is the statement that recreates the index, verbatim from the engine
+	// where it can produce one. An engine that cannot is left empty rather than
+	// having one guessed for it: a rebuild statement that is subtly wrong is
+	// worse than no advice.
+	Def string `json:"def,omitempty"`
 }
 
 // Check is one CHECK constraint, as the catalog spells it.

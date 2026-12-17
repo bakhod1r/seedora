@@ -69,7 +69,26 @@ No database to hand? SQLite needs nothing installed:
 make demo && make dev
 ```
 
-Homebrew, an install script, and a container image are planned; for now `go install` and `make build` are the two ways to get a binary.
+Four other ways to get it:
+
+```bash
+# The install script: works out the platform, verifies the checksum, and
+# installs to ~/.local/bin (SEEDORA_BIN_DIR to change that).
+curl -fsSL https://raw.githubusercontent.com/bakhod1r/seedora/main/install.sh | sh
+
+# Homebrew, once the tap is set up.
+brew install bakhod1r/tap/seedora
+
+# The container image. The UI binds to 0.0.0.0 inside it — see below.
+docker run --rm -p 7777:7777 -e SEEDORA_DSN="postgres://…" ghcr.io/bakhod1r/seedora
+
+# Or build it.
+make build
+```
+
+The install script refuses to install anything it cannot check against the release's `checksums.txt`, and it never reaches for `sudo`: if the target directory needs privileges it says so and stops rather than escalating inside a pipe from the internet.
+
+The image carries the standard engine set. `--build-arg TAGS=warehouse` (or `enterprise`, `nosql`, `all`) builds another, the same way the binary's engine set is chosen. Its `CMD` passes `--host 0.0.0.0`, because a UI bound to loopback inside a container is a UI nothing can reach — which also relaxes the origin guard's `Host` check, so publish the port only where the container boundary is what keeps the page private.
 
 ## How it works
 
@@ -299,7 +318,9 @@ Clicking a relationship's cardinality marker asks what it should be — one-to-m
 
 A join table seeds like any other: its key pairs are assigned from the parent pools rather than drawn, so they are distinct by construction and spread over the parents, and a run asking for more rows than there are possible pairs is refused before it writes anything.
 
-Dropping non-essential indexes before a large run and rebuilding afterwards still helps, and Seedora does not yet detect or suggest it.
+Dropping non-essential indexes before a large run and rebuilding afterwards still helps, and Seedora names the ones it would apply to. A run of 100,000 rows or more into a table with secondary indexes prints them, with the `DROP` and the `CREATE` that puts each back — the `CREATE` being the engine's own spelling, not a reconstruction, on the engines whose catalog can produce one. The seed dialog says the same thing.
+
+It stops there on purpose. A unique index is never named, because the run relies on it to catch a collision, and neither is a primary key. And nothing is dropped: an index Seedora did not create is not Seedora's to remove — the rebuild can cost more than the load it saved, a concurrent reader may be depending on it, and on several engines a dropped index cannot be recovered from anything this tool holds.
 
 ## Supported databases
 
@@ -314,13 +335,46 @@ There are two claims below and they are not the same one. **Tested** means a con
 | PostgreSQL | 12+ | `COPY` |
 | MySQL / MariaDB | 8.0+ / 10.5+ | Prepared chunked multi-row `INSERT` |
 | SQLite | 3.35+ | Prepared chunked `INSERT` |
+| SQL Server | 2022 | TDS bulk copy |
 | CockroachDB | 24.3 | `COPY`, via the Postgres driver |
 | YugabyteDB | 2.25 | `COPY`, via the Postgres driver |
 | TiDB | 8.5 | chunked `INSERT`, via the MySQL driver |
+| ClickHouse | 24.8 | Native-protocol batch |
+| Trino | 483 | Multi-row `INSERT … VALUES` |
+| MongoDB | 7 | Batched `InsertMany` |
+| Cassandra / ScyllaDB | 5.0 | Concurrent prepared `INSERT` |
+| Elasticsearch | 8.15 | `_bulk` |
+| Neo4j | 5 | `UNWIND` batch `CREATE` |
+| DynamoDB | emulator | `BatchWriteItem` |
+| Redis | 7 | Pipelined `HSET` |
+| Firebird | 5.0 | Prepared `INSERT`, one row per execution |
+| Oracle | 23 Free | Array-bound `INSERT` |
 
-The last three have no driver of their own: they speak a wire protocol Seedora already drives. Getting them green took no new driver code but did take two fixes to the Postgres driver, which is the argument for testing rather than assuming. CockroachDB reports `relispartition` as NULL, and the catalog query filtered on `NOT c.relispartition` — `NOT NULL` is NULL, so introspection returned no tables at all. YugabyteDB cannot truncate the same relation twice inside one transaction, which Seedora did routinely whenever a plan covered both a parent and its child; truncates are now one batched statement.
+SQL Server is tested against the 2022 image — the version in the table is the one CI runs, not the oldest the driver would work against — and is the first engine outside the Postgres and MySQL families to run the suite. It needed no change to `db.Driver`, and its own driver already carried the three concessions the engine demands: `DELETE` rather than `TRUNCATE`, since SQL Server refuses to truncate a table any foreign key points at; `DBCC CHECKIDENT … RESEED` after it, so the same `--seed` reproduces the same ids; and the catalog read from `sys.*` rather than `information_schema`, which does not say which columns are identity or computed.
+
+The three wire-compatible engines have no driver of their own: they speak a wire protocol Seedora already drives. Getting them green took no new driver code but did take two fixes to the Postgres driver, which is the argument for testing rather than assuming. CockroachDB reports `relispartition` as NULL, and the catalog query filtered on `NOT c.relispartition` — `NOT NULL` is NULL, so introspection returned no tables at all. YugabyteDB cannot truncate the same relation twice inside one transaction, which Seedora did routinely whenever a plan covered both a parent and its child; truncates are now one batched statement.
 
 Aurora accepts the same DSNs and cannot be containerised, so it stays untested.
+
+ClickHouse is tested differently from the rest, because the suite the others run is written around foreign keys and a transaction that unwinds and ClickHouse has neither. Its tests are the driver's own: the types no other engine has (an inline `Enum8`, `LowCardinality`, a `MATERIALIZED` column that rejects a write, `FixedString` with a default), a full `seed.Run` against a live server, and the `Rollback` that cannot do what its name says — it must return an error naming the rows already written, and now something checks that it does. Running them found a real bug: a generated float into a `Decimal(10,2)` column failed the entire batch, because the native protocol has no float-to-decimal conversion. That is every money column in every schema, and it is fixed.
+
+Trino is tested the same way and against the `memory` catalog, because what a Trino statement may do is the connector's answer rather than Trino's: the stock image ships nothing writable, so the test coordinator is given a catalog that is. Its driver needed no fix. Two things it already got right are now checked rather than asserted — `Rollback` returns an error naming the rows that are already permanent (the Go client refuses `Begin` outright, so every statement is its own committed unit), and a `DELETE` the connector will not do fails with an error that points at the connector instead of a bare SQL message.
+
+MongoDB is tested against both deployments it behaves differently on: a standalone, which has no oplog and therefore no transactions, and a single-node replica set, which has both. The same tests run against each and assert whichever outcome is correct there — a rollback that really unwinds, or an error naming the documents it could not remove. Two bugs came out of running it. A standalone could not be seeded at all: `StartSession` and `StartTransaction` are client-side bookkeeping and both succeed there, so the documented fallback to writing without a transaction was never taken and the first write failed with "Transaction numbers are only allowed on a replica set member or mongos". And every string field in every collection came back without a generator, because the driver reported the BSON spelling `string`, which the inference step does not recognise. Both are fixed; the BSON name is still what `Column.Native` carries.
+
+Cassandra is tested against 5.0, and ScyllaDB rides on the same tests since it speaks the same protocol and carries the same catalog. Two bugs came out of it, both the same shape as the ClickHouse one and both fatal to a whole run: a generated float into a `decimal` column failed with "can not marshal float64 into decimal", and a generated UUID into a `uuid` column failed with "can not marshal uuid.UUID into uuid" — gocql marshals those from `inf.Dec` and `gocql.UUID` and from nothing else. Between them that is every money column and every key column in a schema that uses them.
+
+Elasticsearch is tested against 8.15, and cost three fixes. Its mapping types are its own — `keyword` is the type of every identifier and email in a schema, `long` of every counter — and an unrecognised type is not merely unclassified but skipped, so every document the seeder wrote came out missing those fields. `--truncate` could silently empty nothing: delete-by-query only sees what is searchable, and a document written by `_bulk` is not searchable until a refresh, so a run that followed a recent one kept the old documents and added to them. And an address column — `ip` here, `inet` on Postgres — had no generator anywhere in Seedora, so it was skipped on one engine and rejected document by document on the other; there is one now.
+
+Neo4j is tested against 5, and it is the one engine on the non-relational list whose transaction needs no apology — a rollback really unwinds, which the tests now check rather than assert. Its bug was the quietest one yet: a `Long` property was given a text generator, because Cypher's type names are not ANSI spellings and a property the database reports as mandatory gets unskipped and filled anyway. Neo4j is schemaless and stores whatever it is handed, so nothing failed — the graph was simply wrong. Relationship types are introspected and refused for seeding on purpose: a relationship needs two endpoint nodes and a row of generated values names neither.
+
+DynamoDB is tested against the local emulator, which answers the same API — the service itself needs an account and bills per request, so that is as close as CI gets, and the row above says "emulator" rather than claiming more. Its bug was the loud kind for once: a `number` key attribute was given a text generator, and the service refused the write with `Type mismatch for key`.
+
+Redis is tested too, and its tests are mostly about the refusal. `Introspect` returns an error rather than a schema: there is no catalog, and splitting keys on `:` to invent tables would hand back a fabrication the user could not tell from a real catalog — `user:1` and `user:1:sessions` share a prefix and are not the same thing. Given a schema (which a key template would eventually supply) the rest works, and the tests cover it: a row is a hash under `table:<key>`, a truncate stays inside the prefix, and `Rollback` refuses because MULTI/EXEC is isolation rather than atomicity. Running it also found the bug with the widest reach in this batch — see below — since a key-value store is where a repeated key is silent.
+
+Firebird runs the same end-to-end suite the relational engines run, and passed it without a driver fix. It is worth knowing what it costs: there is no COPY, no bulk protocol, and INSERT takes one row of VALUES, so its bulk path is one prepared statement executed per row. Two things about it differ from the rest and neither is a display choice — an unquoted identifier is folded to upper case and reported that way, so a table written as `users` really is named `USERS`; and there is no `TRUNCATE` of any kind, so `--truncate` is a `DELETE`.
+
+Oracle runs the same suite, against the 23 Free image, and cost one fix. `NUMBER` is not a spelling the inference step knows, and an unclassified column is matched on its name alone — so `id NUMBER` matched the name "id", which means a UUID nearly everywhere else, and the run died on `ORA-01722: unable to convert string value containing 'e' to a number`. The scale decides which kind of number it is now. Two Oracle facts worth knowing before pointing Seedora at one: DDL commits the open transaction, so a schema change made in the diagram cannot be rolled back; and `TRUNCATE` is DDL there too, so `--truncate` is a `DELETE`.
 
 One difference worth knowing: on CockroachDB `--truncate` does not reset sequences, because CockroachDB has no `RESTART IDENTITY`. The same `--seed` reproduces the same row contents there but not the same primary keys.
 
@@ -328,12 +382,13 @@ One difference worth knowing: on CockroachDB `--truncate` does not reset sequenc
 
 | Family | Engines |
 | --- | --- |
-| Relational | SQL Server, Oracle, SAP HANA, Vertica, Firebird |
-| Analytical | ClickHouse, Trino, Redshift, Databricks |
+| Relational | SAP HANA, Vertica |
+| Analytical | Redshift, Databricks |
 | Warehouse | Snowflake, BigQuery |
-| Non-relational | MongoDB, Elasticsearch, Cassandra / ScyllaDB, DynamoDB, Neo4j, Redis |
 
-Most of these have a container and will move up as CI gains one. Snowflake, BigQuery and Databricks need an account and cost money per run, so they cannot be CI-tested at all; they need a manual verification checklist instead, and they will keep saying "written" until somebody works through it.
+None of these can be CI-tested, and each is untestable for its own reason. Snowflake, BigQuery and Databricks need an account and bill per run. Redshift and Aurora are managed services with no container to stand in for them. Vertica's community image is gone: `vertica/vertica-ce` no longer resolves, `opentext/vertica-ce` requires a login, and the one image that does pull — `opentext/vertica-k8s` — ships no `admintools` and no entrypoint, because it is meant to be handed a command by the Kubernetes operator rather than to stand a database up on its own. SAP HANA Express pulls, at roughly 13 GB for an amd64-only image needing 8 GB of RAM, which is more disk than a hosted runner has.
+
+So the whole remaining list is verified by hand or not at all. [docs/verifying-a-cloud-engine.md](docs/verifying-a-cloud-engine.md) is the checklist, and each engine keeps saying "written" until somebody works through it and reports what happened.
 
 Two things about MySQL are worth knowing before you point Seedora at one. Schema changes made in the diagram cannot be rolled back: MySQL commits the open transaction before every DDL statement, so a batch that fails part way leaves the earlier statements applied, and the review dialog says so. And truncation is `DELETE` rather than `TRUNCATE`, because `TRUNCATE` is DDL there and would commit the transaction that a failed run is meant to unwind — so emptying a table that another table's rows still point at is refused, and the error names the constraint.
 

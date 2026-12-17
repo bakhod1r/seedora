@@ -75,8 +75,13 @@ jobs:
       # The diagram's router and layout are plain functions and are tested with
       # node's own runner. No install step and no package.json: the UI has no
       # build toolchain and this does not give it one.
+      #
+      # The files are globbed rather than the directory passed: from Node 24 on,
+      # `node --test tests/ui/` resolves the directory as a module and fails
+      # before running anything. Node is pinned above, so this job would not have
+      # noticed until the pin moved.
       - name: Test the page's geometry
-        run: node --test tests/ui/
+        run: node --test tests/ui/*.test.mjs
 
       - name: Coverage
         run: |

@@ -176,3 +176,35 @@ test("of two clear routes, the shorter one is drawn", () => {
   assert.ok(rightmost < far.left,
     `the route detoured out to ${rightmost}, past a card at ${far.left}`);
 });
+
+// A self join is drawn rather than routed, so it is the one line on the diagram
+// that can be laid over a card without the router ever being asked. At the
+// spacing the columns sit at, the loop it wants is wider than the gap it has.
+test("a self loop stays out of the card beside it", () => {
+  const { selfLoopOut } = app;
+  const me = box("orders", 0, 0, 300, 400);
+  const neighbour = box("users", 328, 0, 300, 400);
+
+  const out = selfLoopOut(me.right, 100, 300, 48, [me, neighbour], "orders");
+
+  assert.ok(me.right + out <= neighbour.left,
+    `the loop reaches ${me.right + out}, past a card at ${neighbour.left}`);
+});
+
+// The clamp is a ceiling, not a width: with the room for it, the loop is drawn
+// as wide as it asked to be.
+test("a self loop with room beside it is not narrowed", () => {
+  const me = box("orders", 0, 0, 300, 400);
+  const neighbour = box("users", 900, 0, 300, 400);
+
+  assert.equal(app.selfLoopOut(me.right, 100, 300, 48, [me, neighbour], "orders"), 48);
+});
+
+// Only the cards level with the loop can be in its way. One that shares a
+// column but not a row is not, however close it sits.
+test("a card the self loop is not level with does not narrow it", () => {
+  const me = box("orders", 0, 0, 300, 200);
+  const below = box("users", 328, 600, 300, 200);
+
+  assert.equal(app.selfLoopOut(me.right, 40, 160, 48, [me, below], "orders"), 48);
+});

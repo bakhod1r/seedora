@@ -27,6 +27,9 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	chdriver "github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	// The decimal type the ClickHouse driver itself decodes into; it arrives
+	// with clickhouse-go rather than as a dependency of Seedora's own.
+	"github.com/shopspring/decimal"
 
 	"github.com/bakhod1r/seedora/internal/db"
 	"github.com/bakhod1r/seedora/internal/ddl"
@@ -337,6 +340,11 @@ func (t *Tx) Insert(ctx context.Context, tb *model.Table, cols []string, rows db
 	}
 	defer batch.Close()
 
+	// The native protocol type-checks every value against the column it is
+	// going into, so the few columns that need a different Go type than the
+	// generator produces are worked out once rather than per row.
+	decimals := decimalColumns(tb, cols)
+
 	buf := make([]any, len(cols))
 	var written, buffered int64
 	var loopErr error
@@ -348,6 +356,9 @@ func (t *Tx) Insert(ctx context.Context, tb *model.Table, cols []string, rows db
 			// zero value for its type instead. A column with a DEFAULT should be
 			// left out of the column list rather than sent empty.
 			buf[i] = value(row[c])
+			if decimals[i] {
+				buf[i] = asDecimal(buf[i])
+			}
 		}
 		if err := batch.Append(buf...); err != nil {
 			loopErr = fmt.Errorf("insert into %s: %w", tb.Name, err)
@@ -445,6 +456,55 @@ func (t *Tx) Rollback(context.Context) error {
 	return fmt.Errorf("this run cannot be rolled back: ClickHouse commits as it writes. "+
 		"Already permanent: %s. The database is not in the state it was before the run",
 		strings.Join(what, " and "))
+}
+
+// decimalColumns marks the positions in cols whose column is a Decimal.
+//
+// Nothing else in Seedora needs this, and on every other engine a float into a
+// DECIMAL column is the driver's problem rather than the caller's. ClickHouse's
+// native protocol has no float-to-decimal conversion at all, so a generated
+// float64 into a Decimal(10,2) column fails the whole batch — which is every
+// money column in every schema that has one.
+func decimalColumns(tb *model.Table, cols []string) []bool {
+	out := make([]bool, len(cols))
+	for i, name := range cols {
+		c := tb.Column(name)
+		if c == nil {
+			continue
+		}
+		base, _ := unwrap(c.Native)
+		out[i] = strings.HasPrefix(base, "Decimal")
+	}
+	return out
+}
+
+// asDecimal converts what a generator produces into what the column takes. A
+// value it cannot convert is passed through rather than replaced: the driver's
+// own error names the column and the type, which is more use than a NULL.
+func asDecimal(v any) any {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case decimal.Decimal:
+		return x
+	case float64:
+		return decimal.NewFromFloat(x)
+	case float32:
+		return decimal.NewFromFloat32(x)
+	case int:
+		return decimal.NewFromInt(int64(x))
+	case int32:
+		return decimal.NewFromInt(int64(x))
+	case int64:
+		return decimal.NewFromInt(x)
+	case string:
+		if d, err := decimal.NewFromString(x); err == nil {
+			return d
+		}
+		return x
+	default:
+		return v
+	}
 }
 
 // value adapts the few generated types the batch protocol will not take as they
